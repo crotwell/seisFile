@@ -484,6 +484,137 @@ public class SeedlinkV4Test {
         assertFalse(data.isInfoTerminationPacket());
     }
 
+    @Test
+    public void testPipelinedHandshake() throws Exception {
+        byte[] packets = v4Packet('3', 'D', 7, "IU_ANMO", referenceRecord().toByteArray());
+        // a server that holds every reply until END deadlocks a client that waits for each OK
+        try (FakeServer server = new FakeServer(deferringResponder(V4_HELLO, cmd -> "OK", packets))) {
+            SeedlinkReader reader = new SeedlinkReader("localhost", server.port(), 2, false);
+            try {
+                assertTrue(reader.isV4());
+                assertTrue(reader.isPipelining());
+                reader.selectData("IU", "ANMO", Arrays.asList("00BHZ"));
+                reader.selectData("IU", "COLA", Arrays.asList("00BHZ", "00BHN"));
+                reader.endHandshake();
+                assertTrue(reader.hasNext());
+                assertEquals("7", reader.readPacket().getSeqNum());
+            } finally {
+                reader.close();
+            }
+            List<String> got = server.commands();
+            assertEquals(Arrays.asList("STATION IU_ANMO", "SELECT 00_B_H_Z.D", "DATA",
+                                       "STATION IU_COLA", "SELECT 00_B_H_Z.D", "SELECT 00_B_H_N.D", "DATA", "END"),
+                         got.subList(3, 11));
+        }
+    }
+
+    @Test
+    public void testPipelinedErrorAtEndHandshake() throws Exception {
+        try (FakeServer server = new FakeServer(deferringResponder(V4_HELLO,
+                cmd -> cmd.equals("SELECT 00_B_H_N.D") ? "ERROR ARGUMENTS bad selector" : "OK", null))) {
+            SeedlinkReader reader = new SeedlinkReader("localhost", server.port(), 2, false);
+            try {
+                reader.sendStation("IU", "ANMO");
+                reader.sendSelect("00BHZ");
+                reader.sendSelect("00BHN"); // not thrown here
+                reader.sendData();
+                IOException e = assertThrows(IOException.class, () -> reader.endHandshake());
+                assertTrue(e.getMessage().contains("SELECT 00_B_H_N.D"), e.getMessage());
+                assertTrue(e.getMessage().contains("ERROR ARGUMENTS bad selector"), e.getMessage());
+                // the rejected command is not replayed by reconnect or resume
+                assertEquals(Arrays.asList("STATION IU_ANMO", "SELECT 00_B_H_Z.D", "DATA"),
+                             reader.getState().getCommandList());
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
+    @Test
+    public void testPipelinedFlushCommands() throws Exception {
+        try (FakeServer server = new FakeServer(responder(V4_HELLO, "OK", null))) {
+            SeedlinkReader reader = new SeedlinkReader("localhost", server.port(), 2, false);
+            try {
+                reader.sendStation("IU", "ANMO");
+                reader.sendSelect("00BHZ");
+                reader.flushCommands();
+                reader.flushCommands(); // nothing pending
+                assertEquals(V4_HELLO, reader.sendHello()[0]);
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
+    @Test
+    public void testPipeliningOff() throws Exception {
+        try (FakeServer server = new FakeServer(responder(V4_HELLO, "OK", null,
+                cmd -> cmd.startsWith("SELECT") ? "ERROR ARGUMENTS bad selector" : null))) {
+            SeedlinkReader reader = new SeedlinkReader("localhost", server.port(), 2, false);
+            try {
+                reader.setPipelining(false);
+                reader.sendStation("IU", "ANMO");
+                SeedlinkException e = assertThrows(SeedlinkException.class, () -> reader.sendSelect("00BHZ"));
+                assertTrue(e.getMessage().contains("SELECT 00_B_H_Z.D"), e.getMessage());
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
+    @Test
+    public void testPipeliningOffDrainsPending() throws Exception {
+        try (FakeServer server = new FakeServer(responder(V4_HELLO, "OK", null))) {
+            SeedlinkReader reader = new SeedlinkReader("localhost", server.port(), 2, false);
+            try {
+                reader.sendStation("IU", "ANMO");
+                reader.setPipelining(false);
+                reader.sendSelect("00BHZ"); // reads the STATION reply first, then its own
+                reader.sendData();
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
+    @Test
+    public void testV3NotPipelined() throws Exception {
+        try (FakeServer server = new FakeServer(responder(V3_HELLO, "ERROR UNSUPPORTED", null,
+                cmd -> cmd.startsWith("SELECT") ? "ERROR" : null))) {
+            SeedlinkReader reader = new SeedlinkReader("localhost", server.port(), 2, false);
+            try {
+                assertFalse(reader.isV4());
+                reader.sendStation("ANMO", "IU");
+                assertThrows(SeedlinkException.class, () -> reader.sendSelect("00BHZ"));
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
+    @Test
+    public void testPipelinedRepliesBeforeInfo() throws Exception {
+        String json = "{\"software\":\"RingServer\"}";
+        byte[] info = v4Packet('J', 'I', 0, "", json.getBytes(StandardCharsets.UTF_8));
+        Function<String, byte[]> deferring = deferringResponder(V4_HELLO, cmd -> "OK", null);
+        try (FakeServer server = new FakeServer(cmd -> {
+                if (cmd.startsWith("INFO")) {
+                    // the held OKs, then the INFO packet
+                    return concat(deferring.apply("END"), info);
+                }
+                return deferring.apply(cmd);
+            })) {
+            SeedlinkReader reader = new SeedlinkReader("localhost", server.port(), 2, false);
+            try {
+                reader.sendStation("IU", "ANMO");
+                reader.sendSelect("00BHZ");
+                assertEquals("RingServer", new JSONObject(reader.getInfoString("ID")).getString("software"));
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
     // ---- helpers
 
     static MSeed3Record referenceRecord() throws Exception {
@@ -522,7 +653,17 @@ public class SeedlinkV4Test {
      * Replies like a SeedLink server, the bytes to send after END are given by afterEnd.
      */
     static Function<String, byte[]> responder(String hello, String slprotoReply, byte[] afterEnd) {
+        return responder(hello, slprotoReply, afterEnd, cmd -> null);
+    }
+
+    /** Like responder(), but override gives the reply line to other commands, or null for the default. */
+    static Function<String, byte[]> responder(String hello, String slprotoReply, byte[] afterEnd,
+                                              Function<String, String> override) {
         return cmd -> {
+            String o = override.apply(cmd);
+            if (o != null) {
+                return (o + "\r\n").getBytes(StandardCharsets.US_ASCII);
+            }
             String name = cmd.split(" ")[0];
             switch(name) {
                 case "HELLO":
@@ -535,6 +676,39 @@ public class SeedlinkV4Test {
                     return null;
                 default:
                     return "OK\r\n".getBytes(StandardCharsets.US_ASCII);
+            }
+        };
+    }
+
+    /**
+     * A v4 server that holds back replies, sending them only once the client could not be waiting for one:
+     * SLPROTO and USERAGENT together when USERAGENT arrives, and all other replies when END arrives,
+     * followed by afterEnd. reply gives the reply line for each command other than HELLO, END and BYE.
+     */
+    static Function<String, byte[]> deferringResponder(String hello, Function<String, String> reply, byte[] afterEnd) {
+        ByteArrayOutputStream held = new ByteArrayOutputStream();
+        return cmd -> {
+            String name = cmd.split(" ")[0];
+            switch(name) {
+                case "HELLO":
+                    return (hello + "\r\nTest organization\r\n").getBytes(StandardCharsets.US_ASCII);
+                case "BYE":
+                    return null;
+                case "END": {
+                    byte[] out = concat(held.toByteArray(), afterEnd == null ? new byte[0] : afterEnd);
+                    held.reset();
+                    return out;
+                }
+                default: {
+                    byte[] line = (reply.apply(cmd) + "\r\n").getBytes(StandardCharsets.US_ASCII);
+                    held.write(line, 0, line.length);
+                    if (name.equals("USERAGENT")) {
+                        byte[] out = held.toByteArray();
+                        held.reset();
+                        return out;
+                    }
+                    return null;
+                }
             }
         };
     }
@@ -554,6 +728,7 @@ public class SeedlinkV4Test {
                     InputStream in = s.getInputStream();
                     OutputStream out = s.getOutputStream();
                     StringBuilder line = new StringBuilder();
+                    boolean clientGone = false;
                     int b;
                     while ((b = in.read()) != -1) {
                         if (b == '\n') {
@@ -567,15 +742,23 @@ public class SeedlinkV4Test {
                         line.setLength(0);
                         received.add(cmd);
                         byte[] reply = responder.apply(cmd);
-                        if (reply != null && trickle) {
-                            for (byte r : reply) {
-                                out.write(r);
+                        if (reply == null || clientGone) {
+                            continue;
+                        }
+                        try {
+                            if (trickle) {
+                                for (byte r : reply) {
+                                    out.write(r);
+                                    out.flush();
+                                    Thread.sleep(1);
+                                }
+                            } else {
+                                out.write(reply);
                                 out.flush();
-                                Thread.sleep(1);
                             }
-                        } else if (reply != null) {
-                            out.write(reply);
-                            out.flush();
+                        } catch(IOException e) {
+                            // client closed with replies unread, keep recording the pipelined commands
+                            clientGone = true;
                         }
                     }
                 } catch(IOException | InterruptedException e) {
@@ -590,7 +773,13 @@ public class SeedlinkV4Test {
             return serverSocket.getLocalPort();
         }
 
+        /** The commands received, after waiting for the client to close as pipelined commands may still be in flight. */
         List<String> commands() {
+            try {
+                thread.join(5000);
+            } catch(InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             synchronized(received) {
                 return new ArrayList<>(received);
             }

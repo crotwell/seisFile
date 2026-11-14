@@ -42,6 +42,11 @@ import edu.sc.seis.seisFile.mseed3.MSeed3Record;
  * SeedlinkPacket.isMiniSeed3()) and INFO is returned as JSON. Code that sends its own version 3 syntax commands
  * with sendCmd() or that expects only miniSEED 2 from a server that supports version 4 should either
  * check isV4() or turn the upgrade off with the autoUpgrade constructor argument.
+ * <p>
+ * In version 4 commands are pipelined: STATION, SELECT and DATA are written without waiting for each reply,
+ * and the replies are read at the next endHandshake(), info(), sendHello() or flushCommands(). An ERROR reply
+ * is thrown from there, naming the failed command. Use setPipelining(false) to wait for each reply instead.
+ * Version 3 commands always wait for each reply.
  */
 public class SeedlinkReader {
 
@@ -133,6 +138,7 @@ public class SeedlinkReader {
         in = new PushbackInputStream(new BufferedInputStream(socket.getInputStream()), 3);
         inData = new DataInputStream(in);
         helloLines = null;
+        pendingReplies.clear();
         protocolVersion = 3;
         if (autoUpgrade) {
             negotiateProtocol();
@@ -161,16 +167,101 @@ public class SeedlinkReader {
             return;
         }
         // an ERROR here is fatal, there is no falling back to v3 once the server has offered v4
-        internalSendCmd(SLPROTO_COMMAND + " 4.0");
-        protocolVersion = 4;
-        try {
-            internalSendCmd(USERAGENT_COMMAND + " SeisFile/" + BuildVersion.getVersion());
-        } catch(SeedlinkException e) {
-            // only for logging on the server, not worth failing
-            if (isVerbose()) {
-                getVerboseWriter().println("USERAGENT not accepted: " + e.getMessage());
-            }
+        String slproto = SLPROTO_COMMAND + " 4.0";
+        String userAgent = USERAGENT_COMMAND + " SeisFile/" + BuildVersion.getVersion();
+        // pipeline both, then read the two replies in order
+        write(slproto);
+        write(userAgent);
+        out.flush();
+        String slprotoReply = readLine();
+        String userAgentReply = readLine();
+        if (!slprotoReply.equals("OK")) {
+            throw notOk(slproto, slprotoReply);
         }
+        protocolVersion = 4;
+        // USERAGENT is only for logging on the server, not worth failing
+        if (!userAgentReply.equals("OK") && isVerbose()) {
+            getVerboseWriter().println("USERAGENT not accepted: " + userAgentReply);
+        }
+    }
+
+    private static SeedlinkException notOk(String cmd, String line) {
+        return new SeedlinkException("Command " + cmd + " did not return OK" + (line.isEmpty() ? "" : ": " + line));
+    }
+
+    /**
+     * True if version 4 commands are pipelined, the default.
+     */
+    public boolean isPipelining() {
+        return pipelining;
+    }
+
+    /**
+     * Turns pipelining of version 4 commands on or off. When on, STATION, SELECT and DATA replies are read at the
+     * next endHandshake(), info(), sendHello() or flushCommands() and an ERROR reply is thrown from there. When off,
+     * each command waits for its reply as in version 3. Has no effect on version 3 connections. SLPROTO and
+     * USERAGENT are pipelined during connection regardless of this setting.
+     * @param pipelining true to pipeline version 4 commands.
+     */
+    public void setPipelining(boolean pipelining) {
+        this.pipelining = pipelining;
+    }
+
+    private boolean isPipelined() {
+        return isV4() && pipelining;
+    }
+
+    /**
+     * Reads the replies to any pipelined commands. If any command was not accepted, all the replies are still read
+     * and an exception for the first failed command is thrown, which is also removed from the commands that are
+     * replayed by reconnect and resume.
+     * @throws IOException if an I/O Exception occurs.
+     * @throws SeedlinkException if a pipelined command did not return OK.
+     */
+    public void flushCommands() throws IOException, SeedlinkException {
+        if (pendingReplies.isEmpty()) {
+            return;
+        }
+        out.flush();
+        SeedlinkException first = null;
+        try {
+            while (!pendingReplies.isEmpty()) {
+                PendingCommand pending = pendingReplies.get(0);
+                String line = readLine();
+                pendingReplies.remove(0);
+                if (!line.equals("OK")) {
+                    if (pending.recorded) {
+                        sentCommands.remove(sentCommands.lastIndexOf(pending.cmd));
+                    }
+                    if (first == null) {
+                        first = notOk(pending.cmd, line);
+                    }
+                }
+            }
+        } finally {
+            pendingReplies.clear();
+        }
+        if (first != null) {
+            throw first;
+        }
+    }
+
+    /** flushCommands() for methods that may only throw IOException. */
+    private void flushCommandsIO() throws IOException {
+        try {
+            flushCommands();
+        } catch(SeedlinkException e) {
+            throw new IOException(e.getMessage(), e);
+        }
+    }
+
+    private static class PendingCommand {
+        PendingCommand(String cmd) {
+            this.cmd = cmd;
+        }
+        final String cmd;
+        /** true if added to sentCommands by sendCmd(). */
+        boolean recorded = false;
     }
 
     /**
@@ -589,6 +680,8 @@ public class SeedlinkReader {
      */
     public void info(String level) throws IOException {
         send("INFO " + level);
+        // pipelined replies come before the INFO packets
+        flushCommandsIO();
     }
 
     /**
@@ -597,6 +690,8 @@ public class SeedlinkReader {
      */
     public void endHandshake() throws IOException {
         send("END");
+        // pipelined replies come before the first packet
+        flushCommandsIO();
     }
 
     public void close() {
@@ -621,6 +716,7 @@ public class SeedlinkReader {
         socket = null;
         in = null;
         out = null;
+        pendingReplies.clear();
     }
 
     public boolean isConnected() {
@@ -844,6 +940,7 @@ public class SeedlinkReader {
         if (useCached && helloLines != null) {
             return helloLines;
         }
+        flushCommands();
         send("HELLO");
         String[] lines = new String[2];
         lines[0] = readLine();
@@ -888,6 +985,9 @@ public class SeedlinkReader {
     public void sendCmd(String cmd) throws IOException, SeedlinkException {
         internalSendCmd(cmd);
         sentCommands.add(cmd);
+        if (isPipelined()) {
+            pendingReplies.get(pendingReplies.size() - 1).recorded = true;
+        }
     }
 
     /**
@@ -1153,19 +1253,32 @@ public class SeedlinkReader {
     }
 
     protected void internalSendCmd(String cmd) throws IOException, SeedlinkException {
+        if (isPipelined()) {
+            // the reply is read later by flushCommands()
+            write(cmd);
+            pendingReplies.add(new PendingCommand(cmd));
+            return;
+        }
+        // replies still pending from before pipelining was turned off come first
+        flushCommands();
         send(cmd);
         String line = readLine();
         if (!line.equals("OK")) {
-            throw new SeedlinkException("Command " + cmd + " did not return OK" + (line.isEmpty() ? "" : ": " + line));
+            throw notOk(cmd, line);
         }
     }
 
     void send(String cmd) throws IOException {
+        write(cmd);
+        out.flush();
+    }
+
+    /** Writes the command without flushing. */
+    private void write(String cmd) throws IOException {
         if (isVerbose()) {
             getVerboseWriter().println("send '" + cmd + "'");
         }
         out.write((cmd + "\r").getBytes());
-        out.flush();
     }
 
     PushbackInputStream in;
@@ -1189,6 +1302,11 @@ public class SeedlinkReader {
     private int protocolVersion = 3;
 
     private boolean autoUpgrade = true;
+
+    private boolean pipelining = true;
+
+    /** Pipelined commands whose replies have not been read yet, in the order sent. */
+    private final List<PendingCommand> pendingReplies = new ArrayList<>();
 
     private String[] helloLines;
 
