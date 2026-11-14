@@ -14,6 +14,7 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -390,6 +391,14 @@ public class SeedlinkReader {
         startBits[1] = (byte)in.read();
         startBits[2] = (byte)in.read();
         String start = new String(startBits);
+        if (isV4() && start.equals("ERR")) {
+            // server reported an error in place of a packet, like libslink report the message
+            try {
+                throw new IOException("SeedLink server error: ERR" + readLine());
+            } catch(SeedlinkException e) {
+                throw new IOException("SeedLink server error, unable to read message", e);
+            }
+        }
         if (start.equals("END")) {
             if (isVerbose()) {
                 getVerboseWriter().println("END received");
@@ -650,12 +659,12 @@ public class SeedlinkReader {
     public void resume() throws IOException, SeedlinkException {
         close();
         initConnection();
-        String nextSeqCmd = DATA_COMMAND + " " + nextSeq(seedlinkState.getGlobalLastSequence(), seedlinkState.isV4());
+        String nextSeq = nextSeq(seedlinkState.getGlobalLastSequence(), seedlinkState.isV4());
         for (String cmd : sentCommands) {
             if (! (cmd.startsWith(DATA_COMMAND) || cmd.startsWith(TIME_COMMAND))) {
                 internalSendCmd(cmd);
             } else {
-                internalSendCmd(nextSeqCmd);
+                internalSendCmd(resumeDataCommand(cmd, nextSeq, seedlinkState.isV4()));
             }
         }
         endHandshake();
@@ -682,12 +691,12 @@ public class SeedlinkReader {
         SeedlinkReader reader = new SeedlinkReader(seedlinkState);
         reader.setVerbose(verbose);
         reader.initConnection();
-        String nextSeqCmd = DATA_COMMAND + " " + nextSeq(seedlinkState.getGlobalLastSequence(), seedlinkState.isV4());
+        String nextSeq = nextSeq(seedlinkState.getGlobalLastSequence(), seedlinkState.isV4());
         for (String cmd : seedlinkState.getCommandList()) {
             if (! (cmd.startsWith(DATA_COMMAND) || cmd.startsWith(TIME_COMMAND))) {
                 reader.internalSendCmd(cmd);
             } else {
-                reader.internalSendCmd(nextSeqCmd);
+                reader.internalSendCmd(resumeDataCommand(cmd, nextSeq, seedlinkState.isV4()));
             }
         }
         return reader;
@@ -754,7 +763,8 @@ public class SeedlinkReader {
                 reader.internalSendCmd(cmd);
             } else {
                 if (seedlinkState.contains(lastNet, lastStation)) {
-                    String resumeCmd = createResumeDataCommand( lastNet,  lastStation, seedlinkState);
+                    String staSeq = seedlinkState.getForStation(lastNet, lastStation);
+                    String resumeCmd = resumeDataCommand(cmd, nextSeq(staSeq, seedlinkState.isV4()), seedlinkState.isV4());
                     reader.internalSendCmd(resumeCmd);
                 } else {
                     System.out.println("Last for station not found: "+lastStation);
@@ -775,8 +785,25 @@ public class SeedlinkReader {
             return DATA_COMMAND;
         }
     }
+    /**
+     * Creates the DATA command to resume after a DATA or TIME command. In version 4 the DATA command
+     * keeps the time window, DATA seq [start [end]], so like libslink the window is kept when resuming.
+     * @param cmd the original DATA or TIME command.
+     * @param nextSeq the sequence number to resume from.
+     * @param v4 true if the commands are version 4.
+     * @return the DATA command.
+     */
+    static String resumeDataCommand(String cmd, String nextSeq, boolean v4) {
+        String[] p = cmd.trim().split(" +");
+        if (v4 && p[0].equals(DATA_COMMAND) && p.length > 2) {
+            return DATA_COMMAND + " " + nextSeq + " " + String.join(" ", Arrays.copyOfRange(p, 2, p.length));
+        }
+        return DATA_COMMAND + " " + nextSeq;
+    }
+
     public static String nextSeq(String seq) {
-        String next = Integer.toHexString(Integer.parseInt(seq, 16) +1).toUpperCase();
+        // version 3 sequence numbers are 24 bit and wrap at FFFFFF
+        String next = Integer.toHexString((Integer.parseInt(seq, 16) +1) & 0xFFFFFF).toUpperCase();
         while (next.length()<6) { next = "0"+next;}
         return next;
     }
@@ -828,15 +855,14 @@ public class SeedlinkReader {
     protected String readLine() throws IOException, SeedlinkException {
         StringBuffer buf = new StringBuffer();
         int next = in.read();
-        while (next != '\r' && next != '\n' && in.available() > 0) {
-            // only do the verbose printing when either hit end of line or
-            // no more chars available
-            buf.append((char) next);
-            next = in.read();
+        // read the whole line even if it arrives in pieces, like libslink
+        while (next != '\r' && next != '\n') {
             if (next == -1) {
                 // oops, no more bytes in stream
                 throw new SeedlinkException("read returned -1, socket closed??? buf="+buf);
             }
+            buf.append((char) next);
+            next = in.read();
         }
         if (isVerbose()) {
             getVerboseWriter().println("recv '"+buf+"'");

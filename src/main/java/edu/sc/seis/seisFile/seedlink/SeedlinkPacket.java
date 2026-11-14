@@ -162,7 +162,9 @@ public class SeedlinkPacket {
 
     public boolean isInfoPacket() {
         if (isV4()) {
-            return format == FORMAT_JSON;
+            // like libslink, only the INFO and ERROR JSON subformats are responses to INFO
+            return format == FORMAT_JSON
+                    && (subformat == SUBFORMAT_JSON_INFO || subformat == SUBFORMAT_JSON_ERROR);
         }
         return seqNum.startsWith("INFO ");
     }
@@ -219,6 +221,8 @@ public class SeedlinkPacket {
     public static final char FORMAT_MSEED3 = '3';
 
     public static final char FORMAT_JSON = 'J';
+
+    public static final char SUBFORMAT_JSON_INFO = 'I';
 
     public static final char SUBFORMAT_JSON_ERROR = 'E';
 
