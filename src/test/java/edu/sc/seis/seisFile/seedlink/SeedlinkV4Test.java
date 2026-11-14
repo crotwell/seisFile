@@ -456,6 +456,143 @@ public class SeedlinkV4Test {
         assertEquals("DATA 00001B", SeedlinkReader.resumeDataCommand("TIME 2024,01,01,00,00,00", "00001B", false));
     }
 
+    // ---- resume with STATION wildcards, stations tracked like libslink
+
+    @Test
+    public void testGlobMatch() {
+        assertTrue(SeedlinkReader.globMatch("IU_ANMO", "IU_*"));
+        assertTrue(SeedlinkReader.globMatch("IU_ANMO", "*_AN?O"));
+        assertTrue(SeedlinkReader.globMatch("IU_ANMO", "IU_ANMO"));
+        assertFalse(SeedlinkReader.globMatch("IU_ANMO", "II_*"));
+        assertFalse(SeedlinkReader.globMatch("IU_ANMO", "IU_AN?"));
+        // regex characters in the pattern are literal
+        assertFalse(SeedlinkReader.globMatch("IU_AXMO", "IU_A.MO"));
+    }
+
+    @Test
+    public void testResumeWildcardV4() throws Exception {
+        List<String> cmds = new ArrayList<>(Arrays.asList("STATION IU_*", "SELECT *_B_H_Z.D", "DATA"));
+        List<String> original = new ArrayList<>(cmds);
+        try (FakeServer server = new FakeServer(responder(V4_HELLO, "OK", null))) {
+            SeedlinkState state = new SeedlinkState("localhost", server.port(), cmds);
+            state.setProtocolVersion(4);
+            state.put("IU", "COLA", "30");
+            state.put("IU", "ANMO", "26");
+            state.put("II", "PFO", "40"); // not matched by any STATION
+            SeedlinkReader.resume(state, false).close();
+            assertEquals(Arrays.asList("STATION IU_ANMO", "SELECT *_B_H_Z.D", "DATA 27",
+                                       "STATION IU_COLA", "SELECT *_B_H_Z.D", "DATA 31",
+                                       "STATION IU_*", "SELECT *_B_H_Z.D", "DATA", "BYE"),
+                         server.commands().subList(3, 13));
+            assertEquals(original, state.getCommandList());
+        }
+    }
+
+    @Test
+    public void testResumeWildcardV3() throws Exception {
+        List<String> cmds = new ArrayList<>(Arrays.asList("STATION * IU", "SELECT BHZ.D", "DATA"));
+        try (FakeServer server = new FakeServer(responder(V3_HELLO, "ERROR UNSUPPORTED", null))) {
+            SeedlinkState state = new SeedlinkState("localhost", server.port(), cmds);
+            state.put("IU", "ANMO", "00001A");
+            SeedlinkReader.resume(state, false).close();
+            assertEquals(Arrays.asList("HELLO", "STATION ANMO IU", "SELECT BHZ.D", "DATA 00001B",
+                                       "STATION * IU", "SELECT BHZ.D", "DATA", "BYE"),
+                         server.commands());
+        }
+    }
+
+    @Test
+    public void testResumeWildcardWithExplicitStation() throws Exception {
+        List<String> cmds = new ArrayList<>(Arrays.asList("STATION IU_*", "DATA",
+                                                          "STATION IU_ANMO", "SELECT 00_B_H_Z.D", "DATA"));
+        try (FakeServer server = new FakeServer(responder(V4_HELLO, "OK", null))) {
+            SeedlinkState state = new SeedlinkState("localhost", server.port(), cmds);
+            state.setProtocolVersion(4);
+            state.put("IU", "ANMO", "26");
+            state.put("IU", "COLA", "30");
+            SeedlinkReader.resume(state, false).close();
+            // explicit first, then tracked without SELECT as the wildcard selects all, then the wildcard
+            assertEquals(Arrays.asList("STATION IU_ANMO", "SELECT 00_B_H_Z.D", "DATA 27",
+                                       "STATION IU_COLA", "DATA 31",
+                                       "STATION IU_*", "DATA", "BYE"),
+                         server.commands().subList(3, 11));
+        }
+    }
+
+    @Test
+    public void testResumeWildcardSelectorsCombined() throws Exception {
+        List<String> cmds = new ArrayList<>(Arrays.asList("STATION IU_*", "SELECT *_B_H_Z.D", "DATA",
+                                                          "STATION *_ANMO", "SELECT *_B_H_Z.D", "SELECT *_L_H_Z.D", "DATA"));
+        try (FakeServer server = new FakeServer(responder(V4_HELLO, "OK", null))) {
+            SeedlinkState state = new SeedlinkState("localhost", server.port(), cmds);
+            state.setProtocolVersion(4);
+            state.put("IU", "ANMO", "26");
+            SeedlinkReader.resume(state, false).close();
+            assertEquals(Arrays.asList("STATION IU_ANMO", "SELECT *_B_H_Z.D", "SELECT *_L_H_Z.D", "DATA 27"),
+                         server.commands().subList(3, 7));
+        }
+    }
+
+    @Test
+    public void testResumeWildcardNegatedNotTracked() throws Exception {
+        List<String> cmds = new ArrayList<>(Arrays.asList("STATION IU_*", "SELECT !*_L_H_Z.D", "DATA",
+                                                          "STATION *_ANMO", "SELECT *_B_H_Z.D", "DATA"));
+        try (FakeServer server = new FakeServer(responder(V4_HELLO, "OK", null))) {
+            SeedlinkState state = new SeedlinkState("localhost", server.port(), cmds);
+            state.setProtocolVersion(4);
+            state.put("IU", "ANMO", "26");
+            SeedlinkReader.resume(state, false).close();
+            assertEquals(Arrays.asList("STATION IU_*", "SELECT !*_L_H_Z.D", "DATA",
+                                       "STATION *_ANMO", "SELECT *_B_H_Z.D", "DATA", "BYE"),
+                         server.commands().subList(3, 10));
+        }
+    }
+
+    @Test
+    public void testResumeWildcardKeepsV4TimeWindow() throws Exception {
+        String window = "2024-01-01T00:00:00.000Z 2024-01-01T01:00:00.000Z";
+        List<String> cmds = new ArrayList<>(Arrays.asList("STATION IU_*", "DATA ALL " + window));
+        try (FakeServer server = new FakeServer(responder(V4_HELLO, "OK", null))) {
+            SeedlinkState state = new SeedlinkState("localhost", server.port(), cmds);
+            state.setProtocolVersion(4);
+            state.put("IU", "ANMO", "26");
+            SeedlinkReader.resume(state, false).close();
+            assertTrue(server.commands().contains("DATA 27 " + window), server.commands().toString());
+        }
+    }
+
+    @Test
+    public void testResumeWildcardStationGoneV4() throws Exception {
+        List<String> cmds = new ArrayList<>(Arrays.asList("STATION IU_*", "SELECT *_B_H_Z.D", "DATA"));
+        try (FakeServer server = new FakeServer(deferringResponder(V4_HELLO,
+                cmd -> cmd.equals("STATION IU_GONE") || cmd.equals("DATA 27") ? "ERROR ARGUMENTS no such station" : "OK",
+                null))) {
+            SeedlinkState state = new SeedlinkState("localhost", server.port(), cmds);
+            state.setProtocolVersion(4);
+            state.put("IU", "GONE", "26");
+            SeedlinkReader reader = SeedlinkReader.resume(state, false);
+            try {
+                reader.endHandshake(); // errors for the tracked station are not thrown
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
+    @Test
+    public void testResumeWildcardStationGoneV3() throws Exception {
+        List<String> cmds = new ArrayList<>(Arrays.asList("STATION * IU", "SELECT BHZ.D", "DATA"));
+        try (FakeServer server = new FakeServer(responder(V3_HELLO, "ERROR UNSUPPORTED", null,
+                cmd -> cmd.equals("STATION GONE IU") ? "ERROR" : null))) {
+            SeedlinkState state = new SeedlinkState("localhost", server.port(), cmds);
+            state.put("IU", "GONE", "00001A");
+            SeedlinkReader.resume(state, false).close();
+            // the rest of the tracked station is skipped
+            assertEquals(Arrays.asList("HELLO", "STATION GONE IU", "STATION * IU", "SELECT BHZ.D", "DATA", "BYE"),
+                         server.commands());
+        }
+    }
+
     @Test
     public void testV4ErrorAfterEnd() throws Exception {
         byte[] error = "ERROR UNEXPECTED no stations\r\n".getBytes(StandardCharsets.US_ASCII);

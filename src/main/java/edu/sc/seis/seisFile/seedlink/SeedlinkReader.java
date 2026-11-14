@@ -15,8 +15,12 @@ import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -229,7 +233,11 @@ public class SeedlinkReader {
                 PendingCommand pending = pendingReplies.get(0);
                 String line = readLine();
                 pendingReplies.remove(0);
-                if (!line.equals("OK")) {
+                if (!line.equals("OK") && pending.tolerated) {
+                    if (isVerbose()) {
+                        getVerboseWriter().println("Command not accepted (" + pending.cmd + "), continuing via wildcard: " + line);
+                    }
+                } else if (!line.equals("OK")) {
                     if (pending.recorded) {
                         sentCommands.remove(sentCommands.lastIndexOf(pending.cmd));
                     }
@@ -262,6 +270,8 @@ public class SeedlinkReader {
         final String cmd;
         /** true if added to sentCommands by sendCmd(). */
         boolean recorded = false;
+        /** true if an error reply is not fatal, see sendTolerated(). */
+        boolean tolerated = false;
     }
 
     /**
@@ -805,21 +815,21 @@ public class SeedlinkReader {
      * a DATA or TIME command in the original handshaking phase after each STATION command. Some servers allow
      * multiple STATION commands before a DATA command, but this breaks restarting each station at the
      * last sequence. The caller should call endHandshake() after creationg in order to begin data flow.
-     * This does not function correctly if wildcards have been used in the original request as there is no
-     * guarantee that all stations/channels that might match the wildcards have actually been seen before the
-     * interruption, and so the wildcard commands may need to be repeated. Resuming after STATION comamnds with wildcards
-     * should be handled externally by the client.
+     * <p>
+     * STATION commands with wildcards are handled like libslink does. Each station in the state that matches
+     * a wildcarded STATION, and has no STATION of its own, is resumed from its own sequence number with the
+     * SELECT commands of the matching wildcarded STATION commands. These are sent after the STATION commands
+     * without wildcards and before the wildcarded STATION commands, which then request the next available data
+     * so that stations not seen before the interruption are still received. An error for one of these
+     * tracked stations, for example a station no longer on the server, is not fatal as the wildcard
+     * still covers it. The commands for tracked stations are not added to the command list of the state.
+     * Per station sequence numbers are only kept if the client calls SeedlinkState.update(SeedlinkPacket)
+     * for each packet.
      *
      * @throws IOException
      * @throws SeedlinkException
      */
     public static SeedlinkReader resume(SeedlinkState seedlinkState, boolean verbose) throws IOException, SeedlinkException {
-        for (String cmd : seedlinkState.getCommandList()) {
-            if (cmd.startsWith("STATION") && containsWildcard(cmd)) {
-                throw new SeedlinkException("Unable to resume from per-station sequence numbers when using STATION wildcards:" +
-                        cmd);
-            }
-        }
         SeedlinkReader reader = new SeedlinkReader(seedlinkState);
         reader.setVerbose(verbose);
         reader.initConnection();
@@ -828,48 +838,241 @@ public class SeedlinkReader {
                 reader.getVerboseWriter().println("Resume: '" + k + "' after " + seedlinkState.getMap().get(k));
             }
         }
-        String lastStation = null;
-        String lastNet = null;
-        for (String cmd : seedlinkState.getCommandList()) {
-            if (cmd.startsWith("STATION")) {
-                if (lastStation != null) {
-                    // repeated STATION without a DATA or TIME
-                    // try to send DATA anyway?
-                    if (seedlinkState.contains(lastNet, lastStation)) {
-                        String resumeCmd = createResumeDataCommand( lastNet,  lastStation, seedlinkState);
-                        reader.internalSendCmd(resumeCmd);
-                    } else {
-                        reader.internalSendCmd(DATA_COMMAND);
-                    }
-                    lastStation = null;
-                    lastNet = null;
-                }
-                String[] splitCmd = cmd.split(" +");
-                if (seedlinkState.isV4()) {
-                    // STATION NET_STA
-                    int split = splitCmd[1].indexOf('_');
-                    lastNet = splitCmd[1].substring(0, split);
-                    lastStation = splitCmd[1].substring(split + 1);
-                } else {
-                    lastStation = splitCmd[1];
-                    lastNet = splitCmd[2];
-                }
+        // the commands were converted to the negotiated protocol by initConnection()
+        boolean v4 = seedlinkState.isV4();
+        List<StationGroup> wildcards = new ArrayList<>();
+        Set<String> explicit = new HashSet<>();
+        // STATION commands without wildcards first, in their original order
+        for (StationGroup g : groupCommands(seedlinkState.getCommandList(), v4)) {
+            if (g.isWildcard()) {
+                wildcards.add(g);
+                continue;
             }
-            if (! (cmd.startsWith(DATA_COMMAND) || cmd.startsWith(TIME_COMMAND))) {
+            if (g.stationCmd != null) {
+                explicit.add(g.pattern);
+            }
+            for (String cmd : g.commands()) {
                 reader.internalSendCmd(cmd);
-            } else {
-                if (seedlinkState.contains(lastNet, lastStation)) {
-                    String staSeq = seedlinkState.getForStation(lastNet, lastStation);
-                    String resumeCmd = resumeDataCommand(cmd, nextSeq(staSeq, seedlinkState.isV4()), seedlinkState.isV4());
-                    reader.internalSendCmd(resumeCmd);
+            }
+            if (g.dataCmd != null) {
+                if (g.stationCmd != null && seedlinkState.contains(g.net, g.sta)) {
+                    String staSeq = seedlinkState.getForStation(g.net, g.sta);
+                    reader.internalSendCmd(resumeDataCommand(g.dataCmd, nextSeq(staSeq, v4), v4));
                 } else {
-                    System.out.println("Last for station not found: "+lastStation);
+                    System.out.println("Last for station not found: " + g.sta);
                     reader.internalSendCmd(DATA_COMMAND);
                 }
-                lastStation = null;
+            }
+        }
+        if (wildcards.isEmpty()) {
+            return reader;
+        }
+        // then the stations received via wildcards, each from its own sequence number
+        List<String> keys = new ArrayList<>(seedlinkState.keySet());
+        Collections.sort(keys);
+        for (String key : keys) {
+            int dot = key.indexOf('.');
+            if (dot < 0) {
+                continue;
+            }
+            String net = key.substring(0, dot);
+            String sta = key.substring(dot + 1);
+            String id = net + "_" + sta;
+            if (explicit.contains(id)) {
+                continue;
+            }
+            List<StationGroup> matched = new ArrayList<>();
+            for (StationGroup g : wildcards) {
+                if (globMatch(id, g.pattern)) {
+                    matched.add(g);
+                }
+            }
+            if (matched.isEmpty()) {
+                continue;
+            }
+            if (!TRACKABLE_STATION_ID.matcher(id).matches()) {
+                if (reader.isVerbose()) {
+                    reader.getVerboseWriter().println("Not tracking station ID with unsupported characters: '" + id + "'");
+                }
+                continue;
+            }
+            List<String> selects = wildcardSelects(matched);
+            if (selects == null) {
+                if (reader.isVerbose()) {
+                    reader.getVerboseWriter().println("Not tracking " + id + ", negated selectors of multiple wildcard entries");
+                }
+                continue;
+            }
+            String dataCmd = DATA_COMMAND;
+            for (StationGroup g : matched) {
+                if (g.dataCmd != null) {
+                    dataCmd = g.dataCmd;
+                    break;
+                }
+            }
+            String stationCmd = v4 ? "STATION " + id : "STATION " + sta + " " + net;
+            if (!reader.sendTolerated(stationCmd)) {
+                // like libslink, skip to the next station
+                continue;
+            }
+            for (String select : selects) {
+                reader.sendTolerated(select);
+            }
+            String staSeq = seedlinkState.getMap().get(key);
+            reader.sendTolerated(resumeDataCommand(dataCmd, nextSeq(staSeq, v4), v4));
+        }
+        // last the wildcards, for the next available data as each station seen resumes on its own
+        for (StationGroup g : wildcards) {
+            for (String cmd : g.commands()) {
+                reader.internalSendCmd(cmd);
+            }
+            if (g.dataCmd != null) {
+                reader.internalSendCmd(DATA_COMMAND);
             }
         }
         return reader;
+    }
+
+    /**
+     * Combines the SELECT commands of the wildcarded STATION groups matching a station, removing duplicates,
+     * like libslink.
+     * @return the SELECT commands, empty if any group selects all streams, or null if the selectors of
+     * multiple groups cannot be combined because some are negated.
+     */
+    static List<String> wildcardSelects(List<StationGroup> matched) {
+        Set<String> selects = new LinkedHashSet<>();
+        boolean allSelected = false;
+        boolean negated = false;
+        for (StationGroup g : matched) {
+            List<String> groupSelects = g.selects();
+            if (groupSelects.isEmpty()) {
+                allSelected = true;
+            }
+            for (String s : groupSelects) {
+                if (s.substring("SELECT".length()).trim().startsWith("!")) {
+                    negated = true;
+                }
+                selects.add(s);
+            }
+        }
+        if (allSelected) {
+            return new ArrayList<>();
+        }
+        if (matched.size() > 1 && negated) {
+            return null;
+        }
+        return new ArrayList<>(selects);
+    }
+
+    /**
+     * Splits the commands into groups, each a STATION command and the commands up to its DATA or TIME command.
+     * Commands before the first STATION are in a group without a STATION. A STATION without a DATA or TIME
+     * before the next STATION gets a DATA.
+     */
+    static List<StationGroup> groupCommands(List<String> commands, boolean v4) {
+        List<StationGroup> groups = new ArrayList<>();
+        StationGroup current = null;
+        for (String cmd : commands) {
+            if (cmd.startsWith("STATION")) {
+                if (current != null && current.stationCmd != null && current.dataCmd == null) {
+                    // repeated STATION without a DATA or TIME, send DATA anyway
+                    current.dataCmd = DATA_COMMAND;
+                }
+                current = new StationGroup(cmd, v4);
+                groups.add(current);
+            } else {
+                if (current == null || current.dataCmd != null) {
+                    current = new StationGroup(null, v4);
+                    groups.add(current);
+                }
+                if (cmd.startsWith(DATA_COMMAND) || cmd.startsWith(TIME_COMMAND)) {
+                    current.dataCmd = cmd;
+                } else {
+                    current.body.add(cmd);
+                }
+            }
+        }
+        return groups;
+    }
+
+    /** A STATION command with the SELECT and other commands after it and its DATA or TIME command. */
+    static class StationGroup {
+
+        StationGroup(String stationCmd, boolean v4) {
+            this.stationCmd = stationCmd;
+            if (stationCmd == null) {
+                return;
+            }
+            String[] p = stationCmd.trim().split(" +");
+            if (v4) {
+                // STATION NET_STA
+                String arg = p.length > 1 ? p[1] : "*";
+                int split = arg.indexOf('_');
+                net = split < 0 ? "*" : arg.substring(0, split);
+                sta = split < 0 ? arg : arg.substring(split + 1);
+            } else {
+                // STATION sta [net]
+                sta = p.length > 1 ? p[1] : "*";
+                net = p.length > 2 ? p[2] : "*";
+            }
+            pattern = net + "_" + sta;
+        }
+
+        /** null for commands before the first STATION. */
+        final String stationCmd;
+        String net;
+        String sta;
+        /** NET_STA, possibly with wildcards. */
+        String pattern;
+        final List<String> body = new ArrayList<>();
+        String dataCmd;
+
+        boolean isWildcard() {
+            return stationCmd != null && containsWildcard(pattern);
+        }
+
+        /** The STATION and the commands after it, without the DATA or TIME. */
+        List<String> commands() {
+            List<String> out = new ArrayList<>();
+            if (stationCmd != null) {
+                out.add(stationCmd);
+            }
+            out.addAll(body);
+            return out;
+        }
+
+        List<String> selects() {
+            List<String> out = new ArrayList<>();
+            for (String cmd : body) {
+                if (cmd.startsWith("SELECT")) {
+                    out.add(cmd);
+                }
+            }
+            return out;
+        }
+    }
+
+    /**
+     * Matches text against a pattern where '*' matches any characters and '?' matches one character.
+     */
+    static boolean globMatch(String text, String pattern) {
+        StringBuilder regex = new StringBuilder();
+        StringBuilder literal = new StringBuilder();
+        for (char c : pattern.toCharArray()) {
+            if (c == '*' || c == '?') {
+                if (literal.length() > 0) {
+                    regex.append(Pattern.quote(literal.toString()));
+                    literal.setLength(0);
+                }
+                regex.append(c == '*' ? ".*" : ".");
+            } else {
+                literal.append(c);
+            }
+        }
+        if (literal.length() > 0) {
+            regex.append(Pattern.quote(literal.toString()));
+        }
+        return text.matches(regex.toString());
     }
 
     public static String createResumeDataCommand(String lastNet, String lastStation, SeedlinkState state) {
@@ -1268,6 +1471,31 @@ public class SeedlinkReader {
         }
     }
 
+    /**
+     * Sends a command whose error reply is not fatal, like libslink does for a station that a wildcard also
+     * covers. Not added to the commands replayed by reconnect and resume.
+     * @return false if not accepted, always true when pipelined as the reply is read later.
+     */
+    private boolean sendTolerated(String cmd) throws IOException, SeedlinkException {
+        if (isPipelined()) {
+            write(cmd);
+            PendingCommand pending = new PendingCommand(cmd);
+            pending.tolerated = true;
+            pendingReplies.add(pending);
+            return true;
+        }
+        flushCommands();
+        send(cmd);
+        String line = readLine();
+        if (!line.equals("OK")) {
+            if (isVerbose()) {
+                getVerboseWriter().println("Command not accepted (" + cmd + "), continuing via wildcard: " + line);
+            }
+            return false;
+        }
+        return true;
+    }
+
     void send(String cmd) throws IOException {
         write(cmd);
         out.flush();
@@ -1350,6 +1578,8 @@ public class SeedlinkReader {
      * of commands that affect data that were sent to the server. SeedlinkReader does not automatically
      * keep track of these per station sequence numbers as it requires parsing the miniseed records. Clients that
      * desire this should call SeedlinkState.update(SeedlinkPacket) to update the per station sequence number.
+     * This includes stations received via STATION wildcards, which resume(SeedlinkState, boolean) then resumes
+     * individually.
      */
     public SeedlinkState getState() {
         return seedlinkState;
@@ -1375,6 +1605,9 @@ public class SeedlinkReader {
 
     /** The version 4 stream id, LL_B_S_SS[.T], location then band, source and subsource. */
     private static final Pattern V4_STREAM = Pattern.compile("^([^_.]{0,2})_(.)_(.)_(.)(\\..*)?$");
+
+    /** Station IDs that can be tracked from wildcards, as libslink allows. */
+    private static final Pattern TRACKABLE_STATION_ID = Pattern.compile("^[A-Za-z0-9_-]+$");
 
     public static final String EARTHSCOPE_HOST = "rtserve.earthscope.org";
     public static final int EARTHSCOPE_PORT = 18000;
