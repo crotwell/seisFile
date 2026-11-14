@@ -9,14 +9,29 @@ import java.io.PushbackInputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import edu.sc.seis.seisFile.BuildVersion;
 import edu.sc.seis.seisFile.TimeUtils;
 import edu.sc.seis.seisFile.mseed.DataRecord;
 import edu.sc.seis.seisFile.mseed.SeedFormatException;
+import edu.sc.seis.seisFile.mseed3.MSeed3Record;
 
 
 /**
@@ -24,6 +39,18 @@ import edu.sc.seis.seisFile.mseed.SeedFormatException;
  * <a href="https://www.seiscomp.de/seiscomp3/doc/applications/seedlink.html">seedlink</a>
  * Note this implementatino assumes multistation mode. It may be possible to use this in single station mode, but
  * this has not been tested.
+ * <p>
+ * Connecting sends HELLO and, if the server advertises SeedLink 4 (SLPROTO:4.x), upgrades the connection to the
+ * version 4 protocol with SLPROTO 4.0. Servers that only support version 3 are used as before. In version 4 the
+ * STATION, SELECT, DATA and TIME helpers send the version 4 syntax, packets can carry miniSEED 3 (see
+ * SeedlinkPacket.isMiniSeed3()) and INFO is returned as JSON. Code that sends its own version 3 syntax commands
+ * with sendCmd() or that expects only miniSEED 2 from a server that supports version 4 should either
+ * check isV4() or turn the upgrade off with the autoUpgrade constructor argument.
+ * <p>
+ * In version 4 commands are pipelined: STATION, SELECT and DATA are written without waiting for each reply,
+ * and the replies are read at the next endHandshake(), info(), sendHello() or flushCommands(). An ERROR reply
+ * is thrown from there, naming the failed command. Use setPipelining(false) to wait for each reply instead.
+ * Version 3 commands always wait for each reply.
  */
 public class SeedlinkReader {
 
@@ -64,11 +91,32 @@ public class SeedlinkReader {
     }
 
     public SeedlinkReader(String host, int port, int timeoutSeconds, boolean verbose, int connectTimeoutSeconds) throws IOException {
+        this(host, port, timeoutSeconds, verbose, connectTimeoutSeconds, true);
+    }
+
+    /**
+     * Connects to the server, upgrading to SeedLink 4 if it is supported and autoUpgrade is true.
+     * @param host the server host.
+     * @param port the server port.
+     * @param timeoutSeconds the socket read timeout.
+     * @param verbose true to print the commands sent and responses received.
+     * @param connectTimeoutSeconds the socket connect timeout.
+     * @param autoUpgrade true to upgrade to SeedLink 4 if the server supports it, false to stay with version 3
+     *                    without sending anything extra to the server.
+     * @throws IOException if an I/O Exception occurs or the protocol negotiation fails.
+     */
+    public SeedlinkReader(String host, int port, int timeoutSeconds, boolean verbose, int connectTimeoutSeconds, boolean autoUpgrade) throws IOException {
         setVerbose(verbose);
         this.timeoutSeconds = timeoutSeconds;
         this.connectTimeoutSeconds = connectTimeoutSeconds;
+        this.autoUpgrade = autoUpgrade;
         this.seedlinkState = new SeedlinkState(host, port, sentCommands);
-        initConnection();
+        try {
+            initConnection();
+        } catch(SeedlinkException e) {
+            close();
+            throw new IOException(e.getMessage(), e);
+        }
     }
     public SeedlinkReader(SeedlinkState state) {
         this(state, DEFAULT_TIMEOUT_SECOND, false, DEFAULT_TIMEOUT_SECOND);
@@ -83,7 +131,7 @@ public class SeedlinkReader {
         this.seedlinkState = state;
     }
 
-    private void initConnection() throws IOException {
+    private void initConnection() throws IOException, SeedlinkException {
         if (isVerbose()) {
             getVerboseWriter().println("Init SeedLink to "+getHost()+" "+getPort());
         }
@@ -93,6 +141,337 @@ public class SeedlinkReader {
         out = new BufferedOutputStream(socket.getOutputStream());
         in = new PushbackInputStream(new BufferedInputStream(socket.getInputStream()), 3);
         inData = new DataInputStream(in);
+        helloLines = null;
+        pendingReplies.clear();
+        protocolVersion = 3;
+        if (autoUpgrade) {
+            negotiateProtocol();
+        }
+        alignState();
+    }
+
+    /**
+     * Sends HELLO and upgrades to SeedLink 4 if the server supports it, like libslink does.
+     */
+    private void negotiateProtocol() throws IOException, SeedlinkException {
+        String[] hello = sendHello(true);
+        if (!hello[0].regionMatches(true, 0, "SeedLink", 0, "SeedLink".length())) {
+            throw new SeedlinkException("Unrecognized server identification in HELLO response: '" + hello[0] + "'");
+        }
+        boolean serverV4 = false;
+        for (String v : parseSlproto(hello[0])) {
+            if (v.startsWith("4")) {
+                serverV4 = true;
+                if (!v.equals("4.0") && !v.equals("4") && isVerbose()) {
+                    getVerboseWriter().println("Using SeedLink 4.0 instead of unsupported " + v);
+                }
+            }
+        }
+        if (!serverV4) {
+            return;
+        }
+        // an ERROR here is fatal, there is no falling back to v3 once the server has offered v4
+        String slproto = SLPROTO_COMMAND + " 4.0";
+        String userAgent = USERAGENT_COMMAND + " SeisFile/" + BuildVersion.getVersion();
+        // pipeline both, then read the two replies in order
+        write(slproto);
+        write(userAgent);
+        out.flush();
+        String slprotoReply = readLine();
+        String userAgentReply = readLine();
+        if (!slprotoReply.equals("OK")) {
+            throw notOk(slproto, slprotoReply);
+        }
+        protocolVersion = 4;
+        // USERAGENT is only for logging on the server, not worth failing
+        if (!userAgentReply.equals("OK") && isVerbose()) {
+            getVerboseWriter().println("USERAGENT not accepted: " + userAgentReply);
+        }
+    }
+
+    private static SeedlinkException notOk(String cmd, String line) {
+        return new SeedlinkException("Command " + cmd + " did not return OK" + (line.isEmpty() ? "" : ": " + line));
+    }
+
+    /**
+     * True if version 4 commands are pipelined, the default.
+     */
+    public boolean isPipelining() {
+        return pipelining;
+    }
+
+    /**
+     * Turns pipelining of version 4 commands on or off. When on, STATION, SELECT and DATA replies are read at the
+     * next endHandshake(), info(), sendHello() or flushCommands() and an ERROR reply is thrown from there. When off,
+     * each command waits for its reply as in version 3. Has no effect on version 3 connections. SLPROTO and
+     * USERAGENT are pipelined during connection regardless of this setting.
+     * @param pipelining true to pipeline version 4 commands.
+     */
+    public void setPipelining(boolean pipelining) {
+        this.pipelining = pipelining;
+    }
+
+    private boolean isPipelined() {
+        return isV4() && pipelining;
+    }
+
+    /**
+     * Reads the replies to any pipelined commands. If any command was not accepted, all the replies are still read
+     * and an exception for the first failed command is thrown, which is also removed from the commands that are
+     * replayed by reconnect and resume.
+     * @throws IOException if an I/O Exception occurs.
+     * @throws SeedlinkException if a pipelined command did not return OK.
+     */
+    public void flushCommands() throws IOException, SeedlinkException {
+        if (pendingReplies.isEmpty()) {
+            return;
+        }
+        out.flush();
+        SeedlinkException first = null;
+        try {
+            while (!pendingReplies.isEmpty()) {
+                PendingCommand pending = pendingReplies.get(0);
+                String line = readLine();
+                pendingReplies.remove(0);
+                if (!line.equals("OK") && pending.tolerated) {
+                    if (isVerbose()) {
+                        getVerboseWriter().println("Command not accepted (" + pending.cmd + "), continuing via wildcard: " + line);
+                    }
+                } else if (!line.equals("OK")) {
+                    if (pending.recorded) {
+                        sentCommands.remove(sentCommands.lastIndexOf(pending.cmd));
+                    }
+                    if (first == null) {
+                        first = notOk(pending.cmd, line);
+                    }
+                }
+            }
+        } finally {
+            pendingReplies.clear();
+        }
+        if (first != null) {
+            throw first;
+        }
+    }
+
+    /** flushCommands() for methods that may only throw IOException. */
+    private void flushCommandsIO() throws IOException {
+        try {
+            flushCommands();
+        } catch(SeedlinkException e) {
+            throw new IOException(e.getMessage(), e);
+        }
+    }
+
+    private static class PendingCommand {
+        PendingCommand(String cmd) {
+            this.cmd = cmd;
+        }
+        final String cmd;
+        /** true if added to sentCommands by sendCmd(). */
+        boolean recorded = false;
+        /** true if an error reply is not fatal, see sendTolerated(). */
+        boolean tolerated = false;
+    }
+
+    /**
+     * The state, sequence numbers and commands, may have been saved from a connection with a different
+     * protocol than the one just negotiated, so convert it to match.
+     */
+    private void alignState() {
+        if (seedlinkState.getProtocolVersion() != protocolVersion) {
+            convertState(seedlinkState, protocolVersion);
+            if (!lastSeqNum.isEmpty()) {
+                lastSeqNum = seedlinkState.getGlobalLastSequence();
+            }
+        }
+    }
+
+    /**
+     * Servers that support both protocols share a sequence index, so converting is just a matter
+     * of hex versus decimal. The commands are changed to the syntax of the new protocol.
+     */
+    static void convertState(SeedlinkState state, int toProtocol) {
+        int from = state.getProtocolVersion();
+        state.updateGlobalSequence(convertSeq(state.getGlobalLastSequence(), from, toProtocol));
+        for (Map.Entry<String, String> e : state.getMap().entrySet()) {
+            e.setValue(convertSeq(e.getValue(), from, toProtocol));
+        }
+        List<String> converted = new ArrayList<>();
+        for (String cmd : state.getCommandList()) {
+            converted.add(convertCommand(cmd, from, toProtocol));
+        }
+        state.getCommandList().clear();
+        state.getCommandList().addAll(converted);
+        state.setProtocolVersion(toProtocol);
+    }
+
+    static String convertSeq(String seq, int from, int to) {
+        if (from == to) {
+            return seq;
+        }
+        return to == 4 ? seqToV4(seq) : seqToV3(seq);
+    }
+
+    /**
+     * Converts a version 3 hex sequence number to the decimal of version 4.
+     * @param hexSeq the version 3 sequence number.
+     * @return the version 4 sequence number.
+     */
+    public static String seqToV4(String hexSeq) {
+        return Long.toString(Long.parseLong(hexSeq.trim(), 16));
+    }
+
+    /**
+     * Converts a version 4 decimal sequence number to the 24 bit, 6 digit hex of version 3.
+     * @param decSeq the version 4 sequence number.
+     * @return the version 3 sequence number.
+     */
+    public static String seqToV3(String decSeq) {
+        String hex = Long.toHexString(Long.parseUnsignedLong(decSeq.trim()) & 0xFFFFFF).toUpperCase();
+        while (hex.length() < 6) { hex = "0" + hex;}
+        return hex;
+    }
+
+    static String convertCommand(String cmd, int from, int to) {
+        if (from == to) {
+            return cmd;
+        }
+        String[] p = cmd.trim().split(" +");
+        if (to == 4) {
+            if (p[0].equals("STATION") && p.length > 1) {
+                // STATION sta [net]
+                return "STATION " + (p.length > 2 ? p[2] : "*") + "_" + p[1];
+            } else if (cmd.startsWith("SELECT ")) {
+                // not split, an empty location is spaces
+                return "SELECT " + toV4StreamPattern(cmd.substring("SELECT ".length()));
+            } else if (p[0].equals(TIME_COMMAND)) {
+                if (p.length < 2) {
+                    return DATA_COMMAND;
+                }
+                return DATA_COMMAND + " ALL " + timeToV4(p[1]) + (p.length > 2 ? " " + timeToV4(p[2]) : "");
+            } else if (p[0].equals(DATA_COMMAND) && p.length == 2) {
+                return DATA_COMMAND + " " + seqToV4(p[1]);
+            } else if (p[0].equals(DATA_COMMAND) && p.length > 2) {
+                return DATA_COMMAND + " " + (seqToV4(p[1]).equals("0") ? "ALL" : seqToV4(p[1])) + " " + timeToV4(p[2]);
+            }
+        } else {
+            if (p[0].equals("STATION") && p.length > 1 && p[1].indexOf('_') > 0) {
+                int split = p[1].indexOf('_');
+                return "STATION " + p[1].substring(split + 1) + " " + p[1].substring(0, split);
+            } else if (cmd.startsWith("SELECT ")) {
+                return "SELECT " + toV3Selector(cmd.substring("SELECT ".length()));
+            } else if (p[0].equals(DATA_COMMAND) && p.length > 1 && p[1].equals("ALL")) {
+                if (p.length == 2) {
+                    return DATA_COMMAND;
+                }
+                return TIME_COMMAND + " " + timeToV3(p[2]) + (p.length > 3 ? " " + timeToV3(p[3]) : "");
+            } else if (p[0].equals(DATA_COMMAND) && p.length == 2) {
+                return DATA_COMMAND + " " + seqToV3(p[1]);
+            } else if (p[0].equals(DATA_COMMAND) && p.length > 2) {
+                return DATA_COMMAND + " " + seqToV3(p[1]) + " " + timeToV3(p[2]);
+            }
+        }
+        return cmd;
+    }
+
+    static String timeToV4(String v3Time) {
+        try {
+            return V4_TIME_FORMAT.format(V3_TIME_FORMAT.parse(v3Time, Instant::from));
+        } catch(DateTimeException e) {
+            return v3Time;
+        }
+    }
+
+    static String timeToV3(String v4Time) {
+        try {
+            return V3_TIME_FORMAT.format(Instant.parse(v4Time));
+        } catch(DateTimeException e) {
+            return v4Time;
+        }
+    }
+
+    /**
+     * Converts a version 3 selector, [LL]CCC[.T], to the version 4 stream pattern, LL_B_S_SS[.T]. Like
+     * libslink, leading '-' characters or spaces mean an empty location, three character selectors match any
+     * location and anything that cannot be converted, like a selector already in version 4 form, is
+     * returned unchanged.
+     * @param selector the version 3 selector, location and channel with an optional type.
+     * @return the version 4 stream pattern.
+     */
+    public static String toV4StreamPattern(String selector) {
+        int start = 0;
+        while (start < selector.length() && (selector.charAt(start) == '-' || selector.charAt(start) == ' ')) {
+            start++;
+        }
+        boolean emptyLocation = start > 0;
+        String s = selector.substring(start);
+        int dot = s.indexOf('.');
+        String id = dot < 0 ? s : s.substring(0, dot);
+        String type = dot < 0 ? "" : s.substring(dot);
+        for (int i = 0; i < id.length(); i++) {
+            char c = id.charAt(i);
+            if (!(Character.isLetterOrDigit(c) || c == '?' || c == '*')) {
+                return selector;
+            }
+        }
+        switch(id.length()) {
+            case 3:
+                return (emptyLocation ? "" : "*") + "_" + id.charAt(0) + "_" + id.charAt(1) + "_" + id.charAt(2) + type;
+            case 4:
+                return id.charAt(0) + "_" + id.charAt(1) + "_" + id.charAt(2) + "_" + id.charAt(3) + type;
+            case 5:
+                return id.substring(0, 2) + "_" + id.charAt(2) + "_" + id.charAt(3) + "_" + id.charAt(4) + type;
+            default:
+                return selector;
+        }
+    }
+
+    /** Reverse of toV4StreamPattern(), best effort, unchanged if not of that form. */
+    static String toV3Selector(String selector) {
+        Matcher m = V4_STREAM.matcher(selector);
+        if (!m.matches()) {
+            return selector;
+        }
+        String loc = m.group(1);
+        if (loc.isEmpty()) {
+            loc = "  ";
+        } else if (loc.equals("*")) {
+            loc = "";
+        } else if (loc.length() != 2) {
+            return selector;
+        }
+        return loc + m.group(2) + m.group(3) + m.group(4) + (m.group(5) == null ? "" : m.group(5));
+    }
+
+    /**
+     * Pulls the SLPROTO:x.y versions, as the strings x.y, out of the first line of a HELLO response. These come after
+     * the "::" that separates the capabilities from the server identification.
+     * @param helloLine the first line of the HELLO response.
+     * @return the versions, empty if none are advertised.
+     */
+    public static List<String> parseSlproto(String helloLine) {
+        List<String> versions = new ArrayList<>();
+        int caps = helloLine.indexOf("::");
+        if (caps < 0) {
+            return versions;
+        }
+        for (String flag : helloLine.substring(caps + 2).trim().split("\\s+")) {
+            if (flag.startsWith("SLPROTO:") && flag.length() > "SLPROTO:".length()) {
+                versions.add(flag.substring("SLPROTO:".length()));
+            }
+        }
+        return versions;
+    }
+
+    /** True if the connection has been upgraded to SeedLink 4. */
+    public boolean isV4() {
+        return protocolVersion == 4;
+    }
+
+    /** The response to HELLO, from the upgrade negotiation or an explicit sendHello(), null if none yet. */
+    public String[] getHelloLines() {
+        return helloLines;
     }
 
     /**
@@ -113,6 +492,14 @@ public class SeedlinkReader {
         startBits[1] = (byte)in.read();
         startBits[2] = (byte)in.read();
         String start = new String(startBits);
+        if (isV4() && start.equals("ERR")) {
+            // server reported an error in place of a packet, like libslink report the message
+            try {
+                throw new IOException("SeedLink server error: ERR" + readLine());
+            } catch(SeedlinkException e) {
+                throw new IOException("SeedLink server error, unable to read message", e);
+            }
+        }
         if (start.equals("END")) {
             if (isVerbose()) {
                 getVerboseWriter().println("END received");
@@ -182,6 +569,23 @@ public class SeedlinkReader {
 	 */
 	public String getInfoString(String infoType, boolean addNewlines) throws IOException, SeedlinkException,
 			SeedFormatException {
+		if (isV4()) {
+			// a single JSON packet
+			info(infoType);
+			SeedlinkPacket jsonPacket = next();
+			String json = new String(jsonPacket.getMseedBytes(), StandardCharsets.UTF_8);
+			if (jsonPacket.isErrorPacket() || !jsonPacket.isInfoPacket()) {
+				throw new SeedlinkException("INFO " + infoType + " did not return info: " + json);
+			}
+			if (addNewlines) {
+				try {
+					json = new JSONObject(json).toString(2);
+				} catch(JSONException e) {
+					// leave as is
+				}
+			}
+			return json;
+		}
 		SeedlinkPacket infoPacket;
 		String s;
 		info(infoType);
@@ -236,19 +640,37 @@ public class SeedlinkReader {
             getVerboseWriter().println("readPacket(): blocking read for " + SeedlinkPacket.PACKET_SIZE + " bytes, available="
                     + in.available());
         }
-        byte[] bits = new byte[SeedlinkPacket.PACKET_SIZE];
-        inData.readFully(bits);
-        SeedlinkPacket slp = new SeedlinkPacket(bits);
-        lastSeqNum = slp.getSeqNum();
-        seedlinkState.updateGlobalSequence(lastSeqNum);
+        SeedlinkPacket slp;
+        if (isV4()) {
+            slp = SeedlinkPacket.readV4(inData);
+            lastSeqNum = slp.getSeqNum();
+            if (!slp.isInfoPacket()) {
+                seedlinkState.updateGlobalSequence(lastSeqNum);
+            }
+        } else {
+            byte[] bits = new byte[SeedlinkPacket.PACKET_SIZE];
+            inData.readFully(bits);
+            slp = new SeedlinkPacket(bits);
+            lastSeqNum = slp.getSeqNum();
+            seedlinkState.updateGlobalSequence(lastSeqNum);
+        }
         if (isVerbose()) {
             String packetString = EMPTY;
             try {
-                DataRecord dr = slp.getMiniSeed();
-                packetString = " Got a packet: " + slp.getSeqNum() + "  " + dr.getHeader().getNetworkCode() + "  "
-                        + dr.getHeader().getStationIdentifier() + "  " + dr.getHeader().getLocationIdentifier() + "  "
-                        + dr.getHeader().getChannelIdentifier() + "  " + dr.getHeader().getStartTime()
-                        +" "+dr.getHeader().getNumSamples();
+                if (slp.isMiniSeed3()) {
+                    MSeed3Record rec = slp.getMiniSeed3();
+                    packetString = " Got a packet: " + slp.getSeqNum() + "  " + rec.getSourceIdStr() + "  "
+                            + rec.getStartInstant() + " " + rec.getNumSamples();
+                } else if (!slp.isMiniSeed()) {
+                    packetString = " Got a packet: " + slp.getSeqNum() + "  " + slp.getFormat() + slp.getSubformat()
+                            + "  " + slp.getStationId() + " " + slp.getMseedBytes().length + " bytes";
+                } else {
+                    DataRecord dr = slp.getMiniSeed();
+                    packetString = " Got a packet: " + slp.getSeqNum() + "  " + dr.getHeader().getNetworkCode() + "  "
+                            + dr.getHeader().getStationIdentifier() + "  " + dr.getHeader().getLocationIdentifier() + "  "
+                            + dr.getHeader().getChannelIdentifier() + "  " + dr.getHeader().getStartTime()
+                            +" "+dr.getHeader().getNumSamples();
+                }
             } catch(SeedFormatException e) {
                 packetString = "SeedFormatExcpetion parsing packet: " + slp.getSeqNum() + e.getMessage();
             }
@@ -268,6 +690,8 @@ public class SeedlinkReader {
      */
     public void info(String level) throws IOException {
         send("INFO " + level);
+        // pipelined replies come before the INFO packets
+        flushCommandsIO();
     }
 
     /**
@@ -276,6 +700,8 @@ public class SeedlinkReader {
      */
     public void endHandshake() throws IOException {
         send("END");
+        // pipelined replies come before the first packet
+        flushCommandsIO();
     }
 
     public void close() {
@@ -300,6 +726,7 @@ public class SeedlinkReader {
         socket = null;
         in = null;
         out = null;
+        pendingReplies.clear();
     }
 
     public boolean isConnected() {
@@ -338,12 +765,12 @@ public class SeedlinkReader {
     public void resume() throws IOException, SeedlinkException {
         close();
         initConnection();
-        String nextSeqCmd = DATA_COMMAND + " " + nextSeq(seedlinkState.getGlobalLastSequence());
+        String nextSeq = nextSeq(seedlinkState.getGlobalLastSequence(), seedlinkState.isV4());
         for (String cmd : sentCommands) {
             if (! (cmd.startsWith(DATA_COMMAND) || cmd.startsWith(TIME_COMMAND))) {
                 internalSendCmd(cmd);
             } else {
-                internalSendCmd(nextSeqCmd);
+                internalSendCmd(resumeDataCommand(cmd, nextSeq, seedlinkState.isV4()));
             }
         }
         endHandshake();
@@ -370,12 +797,12 @@ public class SeedlinkReader {
         SeedlinkReader reader = new SeedlinkReader(seedlinkState);
         reader.setVerbose(verbose);
         reader.initConnection();
-        String nextSeqCmd = DATA_COMMAND + " " + nextSeq(seedlinkState.getGlobalLastSequence());
+        String nextSeq = nextSeq(seedlinkState.getGlobalLastSequence(), seedlinkState.isV4());
         for (String cmd : seedlinkState.getCommandList()) {
             if (! (cmd.startsWith(DATA_COMMAND) || cmd.startsWith(TIME_COMMAND))) {
                 reader.internalSendCmd(cmd);
             } else {
-                reader.internalSendCmd(nextSeqCmd);
+                reader.internalSendCmd(resumeDataCommand(cmd, nextSeq, seedlinkState.isV4()));
             }
         }
         return reader;
@@ -388,21 +815,21 @@ public class SeedlinkReader {
      * a DATA or TIME command in the original handshaking phase after each STATION command. Some servers allow
      * multiple STATION commands before a DATA command, but this breaks restarting each station at the
      * last sequence. The caller should call endHandshake() after creationg in order to begin data flow.
-     * This does not function correctly if wildcards have been used in the original request as there is no
-     * guarantee that all stations/channels that might match the wildcards have actually been seen before the
-     * interruption, and so the wildcard commands may need to be repeated. Resuming after STATION comamnds with wildcards
-     * should be handled externally by the client.
+     * <p>
+     * STATION commands with wildcards are handled like libslink does. Each station in the state that matches
+     * a wildcarded STATION, and has no STATION of its own, is resumed from its own sequence number with the
+     * SELECT commands of the matching wildcarded STATION commands. These are sent after the STATION commands
+     * without wildcards and before the wildcarded STATION commands, which then request the next available data
+     * so that stations not seen before the interruption are still received. An error for one of these
+     * tracked stations, for example a station no longer on the server, is not fatal as the wildcard
+     * still covers it. The commands for tracked stations are not added to the command list of the state.
+     * Per station sequence numbers are only kept if the client calls SeedlinkState.update(SeedlinkPacket)
+     * for each packet.
      *
      * @throws IOException
      * @throws SeedlinkException
      */
     public static SeedlinkReader resume(SeedlinkState seedlinkState, boolean verbose) throws IOException, SeedlinkException {
-        for (String cmd : seedlinkState.getCommandList()) {
-            if (cmd.startsWith("STATION") && containsWildcard(cmd)) {
-                throw new SeedlinkException("Unable to resume from per-station sequence numbers when using STATION wildcards:" +
-                        cmd);
-            }
-        }
         SeedlinkReader reader = new SeedlinkReader(seedlinkState);
         reader.setVerbose(verbose);
         reader.initConnection();
@@ -411,55 +838,288 @@ public class SeedlinkReader {
                 reader.getVerboseWriter().println("Resume: '" + k + "' after " + seedlinkState.getMap().get(k));
             }
         }
-        String lastStation = null;
-        String lastNet = null;
-        for (String cmd : seedlinkState.getCommandList()) {
-            if (cmd.startsWith("STATION")) {
-                if (lastStation != null) {
-                    // repeated STATION without a DATA or TIME
-                    // try to send DATA anyway?
-                    if (seedlinkState.contains(lastNet, lastStation)) {
-                        String resumeCmd = createResumeDataCommand( lastNet,  lastStation, seedlinkState);
-                        reader.internalSendCmd(resumeCmd);
-                    } else {
-                        reader.internalSendCmd(DATA_COMMAND);
-                    }
-                    lastStation = null;
-                    lastNet = null;
-                }
-                String[] splitCmd = cmd.split(" +");
-                lastStation = splitCmd[1];
-                lastNet = splitCmd[2];
+        // the commands were converted to the negotiated protocol by initConnection()
+        boolean v4 = seedlinkState.isV4();
+        List<StationGroup> wildcards = new ArrayList<>();
+        Set<String> explicit = new HashSet<>();
+        // STATION commands without wildcards first, in their original order
+        for (StationGroup g : groupCommands(seedlinkState.getCommandList(), v4)) {
+            if (g.isWildcard()) {
+                wildcards.add(g);
+                continue;
             }
-            if (! (cmd.startsWith(DATA_COMMAND) || cmd.startsWith(TIME_COMMAND))) {
+            if (g.stationCmd != null) {
+                explicit.add(g.pattern);
+            }
+            for (String cmd : g.commands()) {
                 reader.internalSendCmd(cmd);
-            } else {
-                if (seedlinkState.contains(lastNet, lastStation)) {
-                    String resumeCmd = createResumeDataCommand( lastNet,  lastStation, seedlinkState);
-                    reader.internalSendCmd(resumeCmd);
+            }
+            if (g.dataCmd != null) {
+                if (g.stationCmd != null && seedlinkState.contains(g.net, g.sta)) {
+                    String staSeq = seedlinkState.getForStation(g.net, g.sta);
+                    reader.internalSendCmd(resumeDataCommand(g.dataCmd, nextSeq(staSeq, v4), v4));
                 } else {
-                    System.out.println("Last for station not found: "+lastStation);
+                    System.out.println("Last for station not found: " + g.sta);
                     reader.internalSendCmd(DATA_COMMAND);
                 }
-                lastStation = null;
+            }
+        }
+        if (wildcards.isEmpty()) {
+            return reader;
+        }
+        // then the stations received via wildcards, each from its own sequence number
+        List<String> keys = new ArrayList<>(seedlinkState.keySet());
+        Collections.sort(keys);
+        for (String key : keys) {
+            int dot = key.indexOf('.');
+            if (dot < 0) {
+                continue;
+            }
+            String net = key.substring(0, dot);
+            String sta = key.substring(dot + 1);
+            String id = net + "_" + sta;
+            if (explicit.contains(id)) {
+                continue;
+            }
+            List<StationGroup> matched = new ArrayList<>();
+            for (StationGroup g : wildcards) {
+                if (globMatch(id, g.pattern)) {
+                    matched.add(g);
+                }
+            }
+            if (matched.isEmpty()) {
+                continue;
+            }
+            if (!TRACKABLE_STATION_ID.matcher(id).matches()) {
+                if (reader.isVerbose()) {
+                    reader.getVerboseWriter().println("Not tracking station ID with unsupported characters: '" + id + "'");
+                }
+                continue;
+            }
+            List<String> selects = wildcardSelects(matched);
+            if (selects == null) {
+                if (reader.isVerbose()) {
+                    reader.getVerboseWriter().println("Not tracking " + id + ", negated selectors of multiple wildcard entries");
+                }
+                continue;
+            }
+            String dataCmd = DATA_COMMAND;
+            for (StationGroup g : matched) {
+                if (g.dataCmd != null) {
+                    dataCmd = g.dataCmd;
+                    break;
+                }
+            }
+            String stationCmd = v4 ? "STATION " + id : "STATION " + sta + " " + net;
+            if (!reader.sendTolerated(stationCmd)) {
+                // like libslink, skip to the next station
+                continue;
+            }
+            for (String select : selects) {
+                reader.sendTolerated(select);
+            }
+            String staSeq = seedlinkState.getMap().get(key);
+            reader.sendTolerated(resumeDataCommand(dataCmd, nextSeq(staSeq, v4), v4));
+        }
+        // last the wildcards, for the next available data as each station seen resumes on its own
+        for (StationGroup g : wildcards) {
+            for (String cmd : g.commands()) {
+                reader.internalSendCmd(cmd);
+            }
+            if (g.dataCmd != null) {
+                reader.internalSendCmd(DATA_COMMAND);
             }
         }
         return reader;
     }
 
+    /**
+     * Combines the SELECT commands of the wildcarded STATION groups matching a station, removing duplicates,
+     * like libslink.
+     * @return the SELECT commands, empty if any group selects all streams, or null if the selectors of
+     * multiple groups cannot be combined because some are negated.
+     */
+    static List<String> wildcardSelects(List<StationGroup> matched) {
+        Set<String> selects = new LinkedHashSet<>();
+        boolean allSelected = false;
+        boolean negated = false;
+        for (StationGroup g : matched) {
+            List<String> groupSelects = g.selects();
+            if (groupSelects.isEmpty()) {
+                allSelected = true;
+            }
+            for (String s : groupSelects) {
+                if (s.substring("SELECT".length()).trim().startsWith("!")) {
+                    negated = true;
+                }
+                selects.add(s);
+            }
+        }
+        if (allSelected) {
+            return new ArrayList<>();
+        }
+        if (matched.size() > 1 && negated) {
+            return null;
+        }
+        return new ArrayList<>(selects);
+    }
+
+    /**
+     * Splits the commands into groups, each a STATION command and the commands up to its DATA or TIME command.
+     * Commands before the first STATION are in a group without a STATION. A STATION without a DATA or TIME
+     * before the next STATION gets a DATA.
+     */
+    static List<StationGroup> groupCommands(List<String> commands, boolean v4) {
+        List<StationGroup> groups = new ArrayList<>();
+        StationGroup current = null;
+        for (String cmd : commands) {
+            if (cmd.startsWith("STATION")) {
+                if (current != null && current.stationCmd != null && current.dataCmd == null) {
+                    // repeated STATION without a DATA or TIME, send DATA anyway
+                    current.dataCmd = DATA_COMMAND;
+                }
+                current = new StationGroup(cmd, v4);
+                groups.add(current);
+            } else {
+                if (current == null || current.dataCmd != null) {
+                    current = new StationGroup(null, v4);
+                    groups.add(current);
+                }
+                if (cmd.startsWith(DATA_COMMAND) || cmd.startsWith(TIME_COMMAND)) {
+                    current.dataCmd = cmd;
+                } else {
+                    current.body.add(cmd);
+                }
+            }
+        }
+        return groups;
+    }
+
+    /** A STATION command with the SELECT and other commands after it and its DATA or TIME command. */
+    static class StationGroup {
+
+        StationGroup(String stationCmd, boolean v4) {
+            this.stationCmd = stationCmd;
+            if (stationCmd == null) {
+                return;
+            }
+            String[] p = stationCmd.trim().split(" +");
+            if (v4) {
+                // STATION NET_STA
+                String arg = p.length > 1 ? p[1] : "*";
+                int split = arg.indexOf('_');
+                net = split < 0 ? "*" : arg.substring(0, split);
+                sta = split < 0 ? arg : arg.substring(split + 1);
+            } else {
+                // STATION sta [net]
+                sta = p.length > 1 ? p[1] : "*";
+                net = p.length > 2 ? p[2] : "*";
+            }
+            pattern = net + "_" + sta;
+        }
+
+        /** null for commands before the first STATION. */
+        final String stationCmd;
+        String net;
+        String sta;
+        /** NET_STA, possibly with wildcards. */
+        String pattern;
+        final List<String> body = new ArrayList<>();
+        String dataCmd;
+
+        boolean isWildcard() {
+            return stationCmd != null && containsWildcard(pattern);
+        }
+
+        /** The STATION and the commands after it, without the DATA or TIME. */
+        List<String> commands() {
+            List<String> out = new ArrayList<>();
+            if (stationCmd != null) {
+                out.add(stationCmd);
+            }
+            out.addAll(body);
+            return out;
+        }
+
+        List<String> selects() {
+            List<String> out = new ArrayList<>();
+            for (String cmd : body) {
+                if (cmd.startsWith("SELECT")) {
+                    out.add(cmd);
+                }
+            }
+            return out;
+        }
+    }
+
+    /**
+     * Matches text against a pattern where '*' matches any characters and '?' matches one character.
+     */
+    static boolean globMatch(String text, String pattern) {
+        StringBuilder regex = new StringBuilder();
+        StringBuilder literal = new StringBuilder();
+        for (char c : pattern.toCharArray()) {
+            if (c == '*' || c == '?') {
+                if (literal.length() > 0) {
+                    regex.append(Pattern.quote(literal.toString()));
+                    literal.setLength(0);
+                }
+                regex.append(c == '*' ? ".*" : ".");
+            } else {
+                literal.append(c);
+            }
+        }
+        if (literal.length() > 0) {
+            regex.append(Pattern.quote(literal.toString()));
+        }
+        return text.matches(regex.toString());
+    }
+
     public static String createResumeDataCommand(String lastNet, String lastStation, SeedlinkState state) {
         if (state.contains(lastNet, lastStation)) {
             String staSeq = state.getForStation(lastNet, lastStation);
-            return DATA_COMMAND + " " + nextSeq(staSeq);
+            return DATA_COMMAND + " " + nextSeq(staSeq, state.isV4());
         } else {
             System.out.println("Last for station not found: "+lastStation);
             return DATA_COMMAND;
         }
     }
+    /**
+     * Creates the DATA command to resume after a DATA or TIME command. In version 4 the DATA command
+     * keeps the time window, DATA seq [start [end]], so like libslink the window is kept when resuming.
+     * @param cmd the original DATA or TIME command.
+     * @param nextSeq the sequence number to resume from.
+     * @param v4 true if the commands are version 4.
+     * @return the DATA command.
+     */
+    static String resumeDataCommand(String cmd, String nextSeq, boolean v4) {
+        String[] p = cmd.trim().split(" +");
+        if (v4 && p[0].equals(DATA_COMMAND) && p.length > 2) {
+            return DATA_COMMAND + " " + nextSeq + " " + String.join(" ", Arrays.copyOfRange(p, 2, p.length));
+        }
+        return DATA_COMMAND + " " + nextSeq;
+    }
+
     public static String nextSeq(String seq) {
-        String next = Integer.toHexString(Integer.parseInt(seq, 16) +1).toUpperCase();
+        // version 3 sequence numbers are 24 bit and wrap at FFFFFF
+        String next = Integer.toHexString((Integer.parseInt(seq, 16) +1) & 0xFFFFFF).toUpperCase();
         while (next.length()<6) { next = "0"+next;}
         return next;
+    }
+
+    /**
+     * Gets the next sequence number.
+     * @param seq the last sequence number.
+     * @param v4 true for the decimal of version 4, false for the hex of version 3.
+     * @return the sequence number after seq.
+     */
+    public static String nextSeq(String seq, boolean v4) {
+        return v4 ? nextSeqV4(seq) : nextSeq(seq);
+    }
+
+    /** Gets the next decimal, version 4, sequence number. */
+    public static String nextSeqV4(String seq) {
+        return Long.toUnsignedString(Long.parseUnsignedLong(seq.trim()) + 1);
     }
 
     public static boolean containsWildcard(String cmd) {
@@ -467,25 +1127,42 @@ public class SeedlinkReader {
     }
 
     public String[] sendHello() throws IOException, SeedlinkException {
+        return sendHello(false);
+    }
+
+    /**
+     * Sends HELLO and returns the two line response, the server identification and the organization.
+     *
+     * @param useCached if true and HELLO has already been sent on this connection, such as when
+     *                  upgrading to SeedLink 4, return that response instead of sending HELLO again.
+     * @return the server identification and the organization.
+     * @throws IOException if an I/O Exception occurs.
+     * @throws SeedlinkException if a SeedLink error occurs.
+     */
+    public String[] sendHello(boolean useCached) throws IOException, SeedlinkException {
+        if (useCached && helloLines != null) {
+            return helloLines;
+        }
+        flushCommands();
         send("HELLO");
         String[] lines = new String[2];
         lines[0] = readLine();
         lines[1] = readLine();
+        helloLines = lines;
         return lines;
     }
 
     protected String readLine() throws IOException, SeedlinkException {
         StringBuffer buf = new StringBuffer();
         int next = in.read();
-        while (next != '\r' && next != '\n' && in.available() > 0) {
-            // only do the verbose printing when either hit end of line or
-            // no more chars available
-            buf.append((char) next);
-            next = in.read();
+        // read the whole line even if it arrives in pieces, like libslink
+        while (next != '\r' && next != '\n') {
             if (next == -1) {
                 // oops, no more bytes in stream
                 throw new SeedlinkException("read returned -1, socket closed??? buf="+buf);
             }
+            buf.append((char) next);
+            next = in.read();
         }
         if (isVerbose()) {
             getVerboseWriter().println("recv '"+buf+"'");
@@ -511,6 +1188,9 @@ public class SeedlinkReader {
     public void sendCmd(String cmd) throws IOException, SeedlinkException {
         internalSendCmd(cmd);
         sentCommands.add(cmd);
+        if (isPipelined()) {
+            pendingReplies.get(pendingReplies.size() - 1).recorded = true;
+        }
     }
 
     /**
@@ -628,7 +1308,11 @@ public class SeedlinkReader {
     public void sendStation(String network, String station) throws SeedlinkException, IOException {
         if (network.isEmpty()) {network = "*";}
         if (station.isEmpty()) {station = "*";}
-        sendCmd("STATION " + station + " " + network);
+        if (isV4()) {
+            sendCmd("STATION " + network + "_" + station);
+        } else {
+            sendCmd("STATION " + station + " " + network);
+        }
     }
 
     /**
@@ -654,7 +1338,8 @@ public class SeedlinkReader {
      */
     public void sendSelect(String locationChannel, String type) throws SeedlinkException, IOException {
         if (locationChannel.isEmpty()) {locationChannel = "*";}
-        sendCmd("SELECT " + locationChannel + "." + type);
+        String selector = locationChannel + "." + type;
+        sendCmd("SELECT " + (isV4() ? toV4StreamPattern(selector) : selector));
     }
 
     /**
@@ -718,10 +1403,14 @@ public class SeedlinkReader {
     }
 
     public void sendData(Instant start) throws SeedlinkException, IOException {
-        sendData("000000", start);
+        sendData(isV4() ? "ALL" : "000000", start);
     }
 
     public void sendData(String seqNum, Instant start) throws SeedlinkException, IOException {
+        if (isV4()) {
+            sendCmd(DATA_COMMAND + " " + seqNum + (start == null ? "" : " " + V4_TIME_FORMAT.format(start)));
+            return;
+        }
         DateTimeFormatter seedlinkFormat = TimeUtils.createFormatter("yyyy,MM,dd,HH,mm,ss");
         String startStr = start == null ? "" : seedlinkFormat.format(start);
         sendCmd(DATA_COMMAND+" "+seqNum+" "+startStr);
@@ -732,6 +1421,19 @@ public class SeedlinkReader {
     }
 
     public void sendTime(Instant start, Instant end) throws SeedlinkException, IOException {
+        if (isV4()) {
+            // TIME is gone in v4, DATA takes the time window
+            if (start == null) {
+                if (end != null && isVerbose()) {
+                    getVerboseWriter().println("End time without a start time is not supported, ignoring");
+                }
+                sendCmd(DATA_COMMAND);
+            } else {
+                sendCmd(DATA_COMMAND + " ALL " + V4_TIME_FORMAT.format(start)
+                        + (end == null ? "" : " " + V4_TIME_FORMAT.format(end)));
+            }
+            return;
+        }
         DateTimeFormatter seedlinkFormat = TimeUtils.createFormatter("yyyy,MM,dd,HH,mm,ss");
         String startStr = start == null ? "" : seedlinkFormat.format(start);
         String endStr = end == null ? "" : seedlinkFormat.format(end);
@@ -754,19 +1456,57 @@ public class SeedlinkReader {
     }
 
     protected void internalSendCmd(String cmd) throws IOException, SeedlinkException {
+        if (isPipelined()) {
+            // the reply is read later by flushCommands()
+            write(cmd);
+            pendingReplies.add(new PendingCommand(cmd));
+            return;
+        }
+        // replies still pending from before pipelining was turned off come first
+        flushCommands();
         send(cmd);
         String line = readLine();
         if (!line.equals("OK")) {
-            throw new SeedlinkException("Command " + cmd + " did not return OK");
+            throw notOk(cmd, line);
         }
     }
 
+    /**
+     * Sends a command whose error reply is not fatal, like libslink does for a station that a wildcard also
+     * covers. Not added to the commands replayed by reconnect and resume.
+     * @return false if not accepted, always true when pipelined as the reply is read later.
+     */
+    private boolean sendTolerated(String cmd) throws IOException, SeedlinkException {
+        if (isPipelined()) {
+            write(cmd);
+            PendingCommand pending = new PendingCommand(cmd);
+            pending.tolerated = true;
+            pendingReplies.add(pending);
+            return true;
+        }
+        flushCommands();
+        send(cmd);
+        String line = readLine();
+        if (!line.equals("OK")) {
+            if (isVerbose()) {
+                getVerboseWriter().println("Command not accepted (" + cmd + "), continuing via wildcard: " + line);
+            }
+            return false;
+        }
+        return true;
+    }
+
     void send(String cmd) throws IOException {
+        write(cmd);
+        out.flush();
+    }
+
+    /** Writes the command without flushing. */
+    private void write(String cmd) throws IOException {
         if (isVerbose()) {
             getVerboseWriter().println("send '" + cmd + "'");
         }
         out.write((cmd + "\r").getBytes());
-        out.flush();
     }
 
     PushbackInputStream in;
@@ -786,6 +1526,17 @@ public class SeedlinkReader {
     int connectTimeoutSeconds;
 
     List<String> sentCommands = new ArrayList<>();
+
+    private int protocolVersion = 3;
+
+    private boolean autoUpgrade = true;
+
+    private boolean pipelining = true;
+
+    /** Pipelined commands whose replies have not been read yet, in the order sent. */
+    private final List<PendingCommand> pendingReplies = new ArrayList<>();
+
+    private String[] helloLines;
 
     SeedlinkState seedlinkState;
 
@@ -827,6 +1578,8 @@ public class SeedlinkReader {
      * of commands that affect data that were sent to the server. SeedlinkReader does not automatically
      * keep track of these per station sequence numbers as it requires parsing the miniseed records. Clients that
      * desire this should call SeedlinkState.update(SeedlinkPacket) to update the per station sequence number.
+     * This includes stations received via STATION wildcards, which resume(SeedlinkState, boolean) then resumes
+     * individually.
      */
     public SeedlinkState getState() {
         return seedlinkState;
@@ -841,6 +1594,20 @@ public class SeedlinkReader {
     public static final String DATA_COMMAND = "DATA";
 
     public static final String TIME_COMMAND = "TIME";
+
+    public static final String SLPROTO_COMMAND = "SLPROTO";
+
+    public static final String USERAGENT_COMMAND = "USERAGENT";
+
+    private static final DateTimeFormatter V3_TIME_FORMAT = TimeUtils.createFormatter("yyyy,MM,dd,HH,mm,ss");
+
+    private static final DateTimeFormatter V4_TIME_FORMAT = TimeUtils.createFormatter("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'");
+
+    /** The version 4 stream id, LL_B_S_SS[.T], location then band, source and subsource. */
+    private static final Pattern V4_STREAM = Pattern.compile("^([^_.]{0,2})_(.)_(.)_(.)(\\..*)?$");
+
+    /** Station IDs that can be tracked from wildcards, as libslink allows. */
+    private static final Pattern TRACKABLE_STATION_ID = Pattern.compile("^[A-Za-z0-9_-]+$");
 
     public static final String EARTHSCOPE_HOST = "rtserve.earthscope.org";
     public static final int EARTHSCOPE_PORT = 18000;
@@ -864,4 +1631,6 @@ public class SeedlinkReader {
     public static final String INFO_CONNECTIONS = "CONNECTIONS";
 
     public static final String INFO_ALL = "ALL";
+
+    public static final String INFO_FORMATS = "FORMATS";
 }
