@@ -68,6 +68,12 @@ public class MSeed3Convert {
             header.setO(timeDiff);
         }
         header.setNzTime(refTime);
+        header.setB(0);
+        header.setDelta((float) ms3.samplingAsPeriod());
+        Duration totDuration = Duration.between(refTime, ms3.getLastSampleTime().toInstant());
+        float totTimeDiff = totDuration.toNanos()/1e9F;
+
+        header.setE(totTimeDiff);
         if (eh.quakeLocation()!= null) {
             Location quakeLoc = eh.quakeLocation();
             header.setEvla((float) quakeLoc.getLatitude());
