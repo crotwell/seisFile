@@ -62,6 +62,7 @@ public class FDSNDataSelectClient extends AbstractFDSNClient {
             } else {
                 querier = new FDSNDataSelectQuerier(queryParams);
             }
+            querier.setToken(cmdLine.getToken());
             if (isPrintUrl) {
                 if (cmdLine.doPost) {
                     System.out.println(querier.formURIForPost());

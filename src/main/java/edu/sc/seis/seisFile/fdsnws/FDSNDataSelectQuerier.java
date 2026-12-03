@@ -148,6 +148,9 @@ public class FDSNDataSelectQuerier extends AbstractFDSNQuerier {
             request.setHeader("User-Agent", getUserAgent());
             request.setHeader("Accept", getAcceptHeader());
             request.setHeader("Accept-Encoding", "gzip, deflate");
+            if (this.token != null && this.token.length()>3) {
+                request.setHeader(AUTHORIZATION_HEADER, "Bearer "+getToken());
+            }
             HttpEntity entity = new StringEntity(postQuery);
             request.setEntity(entity);
             // as we have setRedirectsEnabled set for the request config and

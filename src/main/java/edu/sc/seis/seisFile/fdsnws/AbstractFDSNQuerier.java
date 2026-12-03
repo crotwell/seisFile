@@ -80,6 +80,9 @@ public abstract class AbstractFDSNQuerier implements AutoCloseable {
             HttpGet request = new HttpGet(connectionUri);
             request.setHeader("User-Agent", getUserAgent());
             request.setHeader("Accept", getAcceptHeader());
+            if (this.token != null && this.token.length()>3) {
+                request.setHeader(AUTHORIZATION_HEADER, "Bearer "+getToken());
+            }
             TimeQueryLog.add(connectionUri);
 
             httpClient.execute(request, response -> {
@@ -97,6 +100,14 @@ public abstract class AbstractFDSNQuerier implements AutoCloseable {
             throw new FDSNWSException("At-runtime problem with connection", e, connectionUri);
         }
 
+    }
+
+    public void setToken(String token) {
+        this.token = token;
+    }
+
+    protected String getToken() {
+        return token;
     }
 
     protected void processConnection(ClassicHttpResponse response) throws IOException, FDSNWSException, XMLStreamException, URISyntaxException {
@@ -452,8 +463,12 @@ public abstract class AbstractFDSNQuerier implements AutoCloseable {
 
     protected String proxyProtocol = null;
 
+    protected String token;
+
     // URLConnection urlConn;
     protected URI connectionUri;
+
+    public static String AUTHORIZATION_HEADER = "Authorization";
 
     protected int connectTimeout = DEFAULT_CONNECT_TIMEOUT;
 

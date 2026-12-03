@@ -16,6 +16,7 @@ import static edu.sc.seis.seisFile.fdsnws.FDSNDataSelectQueryParams.*;
 public class FDSNDataSelectCmdLineQueryParams {
 
     FDSNDataSelectQueryParams queryParams;
+    private String token = "";
 
     public FDSNDataSelectCmdLineQueryParams() {
         this(FDSNDataSelectQueryParams.DEFAULT_HOST);
@@ -34,6 +35,15 @@ public class FDSNDataSelectCmdLineQueryParams {
     @Option(names = "--port", description = "port to connect to, defaults to ${DEFAULT-VALUE}", defaultValue="80")
     public FDSNDataSelectQueryParams setPort(int port) {
         return this.queryParams.setPort(port);
+    }
+
+    @Option(names = { "--token" }, description="set auth token")
+    public FDSNDataSelectQueryParams setToken(String token) {
+        this.token = token;
+        return this.queryParams;
+    }
+    public String getToken() {
+        return this.token;
     }
 
 
