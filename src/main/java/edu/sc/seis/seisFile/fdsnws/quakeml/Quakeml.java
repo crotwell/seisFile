@@ -113,6 +113,9 @@ public class Quakeml {
             }
         }
         reader = null;
+        if (querier!= null) {
+            querier.close();
+        }
         if (response != null) {
             try {
                 response.close();

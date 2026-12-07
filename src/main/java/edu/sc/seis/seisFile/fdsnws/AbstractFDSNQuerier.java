@@ -115,13 +115,11 @@ public abstract class AbstractFDSNQuerier implements AutoCloseable {
         if (responseCode == 204) {
             empty = true;
             response.close();
-            response = null;
             return;
         } else if (responseCode != 200) {
             error = true;
             errorMessage = "Code: " + responseCode + " " + extractErrorMessage(response);
             response.close();
-            response = null;
             throw new FDSNWSException(errorMessage, connectionUri, responseCode);
         }
         HttpEntity entity = response.getEntity();
@@ -131,11 +129,15 @@ public abstract class AbstractFDSNQuerier implements AutoCloseable {
             entity.writeTo(byteStream);
             inputStream = new ByteArrayInputStream(byteStream.toByteArray());
         } else {
+            // buffer content to disk if large, due to http5 client closing connection
+            // before stax can finish parsing xml
             Path tempFilePath = Files.createTempFile(UUID.randomUUID().toString(), ".xml");
-            Files.copy(entity.getContent(), tempFilePath, REPLACE_EXISTING);
+            try (InputStream in = entity.getContent()) {
+                Files.copy(in, tempFilePath, REPLACE_EXISTING);
+            }
             tempFile = tempFilePath.toFile();
             tempFile.deleteOnExit();
-            inputStream = new FileInputStream(tempFile);
+            inputStream = new BufferedInputStream(new FileInputStream(tempFile));
         }
     }
 

@@ -55,6 +55,9 @@ public class DataRecordIterator implements AutoCloseable {
             }
             in = null;
         }
+        if (querier!= null) {
+            querier.close();
+        }
     }
 
     DataRecord nextDr;

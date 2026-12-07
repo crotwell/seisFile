@@ -184,6 +184,9 @@ public class FDSNStationXML {
             }
         }
         reader = null;
+        if (fdsnStationQuerier != null) {
+            fdsnStationQuerier.close();
+        }
         if (response != null) {
             try {
                 response.close();
