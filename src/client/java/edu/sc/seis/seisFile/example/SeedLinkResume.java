@@ -61,7 +61,8 @@ public class SeedLinkResume {
         System.out.println(savedState.toString(2));
 
 
-        // now resume with per station seq numbers, assume no wildcards used in STATION commands
+        // now resume with per station seq numbers, stations received via wildcards in STATION commands
+        // are each resumed from their own seq number, like libslink
         System.out.println("Resume at per station last sequence number");
         state = SeedlinkState.importFromJson(savedState);
         for(String k : state.getMap().keySet()) {
